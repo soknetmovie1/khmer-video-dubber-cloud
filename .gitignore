@@ -1,0 +1,11 @@
+venv/
+__pycache__/
+*.pyc
+temp/
+output/
+checkpoints_v2/
+projects/
+*.mp3
+*.mp4
+*.wav
+.DS_Store

@@ -1,0 +1,8 @@
+gradio
+edge-tts
+faster-whisper
+deep-translator
+numpy
+certifi
+imageio-ffmpeg
+av
