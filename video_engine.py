@@ -23,6 +23,8 @@ from deep_translator import MyMemoryTranslator
 
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
+os.environ["OMP_NUM_THREADS"] = "2"
+os.environ["MKL_NUM_THREADS"] = "2"
 
 try:
     import av
@@ -89,7 +91,6 @@ def get_latest_video_job():
         return None
 
 
-# (voice_name, pitch_hz, base_rate_pct, label)
 CHARACTER_PRESETS = {
     "male": ("km-KH-PisethNeural", 0, 2, "ប្រុស"),
     "female": ("km-KH-SreymomNeural", 0, 2, "ស្រី"),
@@ -116,13 +117,13 @@ SPEAKER_TAG_PATTERNS = [
 def _get_whisper_model():
     global _WHISPER_MODEL
     if _WHISPER_MODEL is None:
-        cpu_count = os.cpu_count() or 4
-        # "base" ផ្តល់ភាពត្រឹមត្រូវលើភាសាចិនខ្ពស់ជាង "tiny" ខ្លាំង និងនៅតែលឿនលើ CPU (int8)
+        # ប្រើ "tiny" + cpu_threads=2 ដើម្បីកុំឱ្យពេញ RAM 512MB និងគាំង CPU លើ Cloud Server
         _WHISPER_MODEL = WhisperModel(
-            "base",
+            "tiny",
             device="cpu",
             compute_type="int8",
-            cpu_threads=cpu_count,
+            cpu_threads=2,
+            num_workers=1,
         )
     return _WHISPER_MODEL
 
@@ -181,7 +182,6 @@ def _number_to_khmer_words(num_str):
 
 
 def _clean_khmer_subtitle_text(text):
-    """សម្អាតអត្ថបទខ្មែរសម្រាប់ដាក់លើអក្សររត់ SRT (រក្សាអក្ខរាវិរុទ្ធ និងវណ្ណយុត្តិត្រឹមត្រូវ)"""
     if not text:
         return ""
     res = re.sub(r'\s+', ' ', text).strip()
@@ -190,7 +190,6 @@ def _clean_khmer_subtitle_text(text):
 
 
 def _prepare_smooth_khmer_tts(text):
-    """បំប្លែងអក្សរខ្មែរទៅជាសំនៀងអានរលូនសម្រាប់ AI Voice តែប៉ុណ្ណោះ"""
     if not text:
         return ""
     res = text.strip()
@@ -248,13 +247,12 @@ def _contains_khmer(text):
 
 
 def _estimate_segment_gender(samples_16k, sample_rate, start_sec, end_sec):
-    """វិភាគសំឡេងប្រុស/ស្រីដោយប្រើ Median F0 ឆ្លងកាត់ច្រើន Frame ដើម្បីកុំឱ្យលោតភេទខុស"""
     try:
         s_idx = max(0, min(len(samples_16k), int(start_sec * sample_rate)))
         e_idx = max(s_idx, min(len(samples_16k), int(end_sec * sample_rate)))
-        seg = samples_16k[s_idx:min(e_idx, s_idx + int(sample_rate * 2.5))]
-        frame_len = int(sample_rate * 0.04)  # 40ms
-        hop_len = int(sample_rate * 0.02)    # 20ms
+        seg = samples_16k[s_idx:min(e_idx, s_idx + int(sample_rate * 2.0))]
+        frame_len = int(sample_rate * 0.04)
+        hop_len = int(sample_rate * 0.02)
         if len(seg) < frame_len * 2:
             return "female"
 
@@ -287,10 +285,6 @@ def _estimate_segment_gender(samples_16k, sample_rate, start_sec, end_sec):
 
 
 def _google_batch_translate(texts, src_lang="auto"):
-    """
-    បកប្រែជាកញ្ចប់ (20 ឃ្លាក្នុង 1 Request) តាម Google Neural (POST)
-    ជួយឱ្យបកប្រែ ចិន -> ខ្មែរ បានត្រឹមត្រូវខ្ពស់ និងគ្មាន Error 'TooMany'
-    """
     if not texts:
         return []
     global _LAST_TRANSLATE_ERROR
@@ -298,7 +292,6 @@ def _google_batch_translate(texts, src_lang="auto"):
     sl_map = {"zh": "zh-CN", "zh-Hans": "zh-CN", "zh-Hant": "zh-TW", "auto": "auto"}
     sl = sl_map.get(src_lang, src_lang)
 
-    # ប្រើសញ្ញាសម្គាល់ [#i#] ដើម្បីរក្សាលំដាប់ឃ្លាឱ្យត្រូវ 100% ពេលបកប្រែម្តងច្រើនឃ្លា
     tagged_lines = []
     for idx, t in enumerate(texts):
         clean_t = re.sub(r'\s+', ' ', (t or "")).strip()
@@ -325,7 +318,6 @@ def _google_batch_translate(texts, src_lang="auto"):
                 raw = json.loads(resp.read().decode("utf-8"))
 
             full_translated = "".join(part[0] for part in (raw[0] or []) if part and part[0])
-            # បំបែកត្រឡប់តាមសញ្ញាសម្គាល់ [#i#]
             result_map = {}
             parts = re.split(r'\[\s*#\s*(\d+)\s*#\s*\]', full_translated)
             for p_idx in range(1, len(parts) - 1, 2):
@@ -407,7 +399,6 @@ def _microsoft_edge_translate(texts, src_lang="auto", token=""):
 
 
 def _translate_to_khmer(texts, src_lang="auto"):
-    """បកប្រែពហុប្រព័ន្ធ (Google Neural Batch -> Edge Batch -> MyMemory) ការពារ Error TooMany"""
     if not texts:
         return []
     if src_lang == "km":
@@ -420,16 +411,13 @@ def _translate_to_khmer(texts, src_lang="auto"):
     for i in range(0, len(texts), chunk_size):
         chunk = texts[i:i + chunk_size]
 
-        # ជម្រើសទី ១៖ Google Neural Batch (ត្រឹមត្រូវបំផុតសម្រាប់ ចិន -> ខ្មែរ និងមិនងាយជាប់ Rate Limit)
         res_chunk = _google_batch_translate(chunk, src_lang=src_lang)
 
-        # ជម្រើសទី ២៖ Microsoft Edge Batch (បម្រុងពេល Google ជាប់បណ្តោះអាសន្ន)
         if len(res_chunk) != len(chunk) or not any(_contains_khmer(x) for x in res_chunk):
             if not edge_token:
                 edge_token = _get_edge_translate_token()
             res_chunk = _microsoft_edge_translate(chunk, src_lang=src_lang, token=edge_token)
 
-        # ជម្រើសទី ៣៖ MyMemory (ប្រើតែពេលទាំងពីរខាងលើបរាជ័យ ដោយបញ្ចូលឃ្លាជាកញ្ចប់តូច)
         if len(res_chunk) != len(chunk) or not any(_contains_khmer(x) for x in res_chunk):
             res_chunk = []
             mm_src = "zh-CN" if src_lang in ("zh", "zh-CN", "auto") else src_lang
@@ -446,7 +434,7 @@ def _translate_to_khmer(texts, src_lang="auto"):
                     global _LAST_TRANSLATE_ERROR
                     _LAST_TRANSLATE_ERROR = f"MyMemory: {type(e_mm).__name__}"
                     res_chunk.append("")
-                    break  # ឈប់ភ្លាមបើ MyMemory ជាប់ TooMany ដើម្បីកុំឱ្យគាំងយូរ
+                    break
 
         for orig, trans in zip(chunk, res_chunk if len(res_chunk) == len(chunk) else [""] * len(chunk)):
             final_line = _clean_khmer_subtitle_text(trans if _contains_khmer(trans) else orig)
@@ -466,7 +454,6 @@ def _translate_to_khmer(texts, src_lang="auto"):
 
 
 def _merge_close_whisper_segments(raw_segments):
-    """ផ្គុំឃ្លានិយាយជាប់ៗគ្នា ដើម្បីឱ្យបកប្រែបានន័យពេញលេញ និងកាត់បន្ថយចំនួន Request"""
     merged = []
     for seg in raw_segments:
         txt = (seg.text or "").strip()
@@ -540,10 +527,8 @@ def _resolve_video_voice_role(voice_choice, tag_role):
 
 
 def _estimate_target_tts_rate(khmer_text, max_sec, base_rate):
-    """គណនាល្បឿននិយាយ AI ជាមុនឱ្យសមាមាត្រនឹងម៉ោង SRT ដើម្បីកុំឱ្យដាច់ពាក្យចុងប្រយោគ"""
     if max_sec <= 0.3:
         return base_rate
-    # ជាមធ្យម Khmer Neural TTS អានបាន ~13.5 តួអក្សរក្នុង 1 វិនាទី
     est_duration = len(khmer_text) / 13.5
     if est_duration <= max_sec * 0.92:
         return base_rate
@@ -555,7 +540,6 @@ def _estimate_target_tts_rate(khmer_text, max_sec, base_rate):
 async def _download_single_tts_async(sem, text, voice_name, rate_str, pitch_str, raw_mp3):
     global _LAST_TTS_ERROR
     async with sem:
-        # បន្ថែម Jitter បន្តិចដើម្បីកុំឱ្យ Request បុកទៅ Bing ព្រមគ្នាពេក (ការពារ HTTP 429)
         await asyncio.sleep(random.uniform(0.03, 0.18))
         for attempt in range(4):
             use_rate = rate_str if attempt < 2 else "+0%"
@@ -577,7 +561,6 @@ async def _download_single_tts_async(sem, text, voice_name, rate_str, pitch_str,
 
 
 async def _download_batch_tts_async(download_jobs):
-    """ទាញសំឡេង Neural ម្តង 5 ឃ្លាដោយមានលំនឹង ការពារ Error 429 TooMany"""
     sem = asyncio.Semaphore(5)
     coros = [
         _download_single_tts_async(sem, text, voice_name, rate_str, pitch_str, raw_mp3)
@@ -620,7 +603,6 @@ def _decode_mp3_to_mono_44k(mp3_path):
 
 
 def _time_stretch_to_fit(samples, max_sec, sr=44100):
-    """សម្រួលល្បឿនសំឡេងឱ្យចប់ទាន់ម៉ោង SRT ដោយរក្សាសំនៀងដើម (Pitch) ឥតប្រែប្រួល"""
     current_sec = len(samples) / float(sr)
     if current_sec <= max_sec or max_sec <= 0.2:
         return samples
@@ -740,7 +722,6 @@ def _synthesize_dubbed_track(srt_items, total_duration_sec, voice_choice, work_d
         if not normalized_for_tts:
             continue
 
-        # ទុកចន្លោះសុវត្ថិភាព 0.04s មុនឃ្លាបន្ទាប់ ដើម្បីកុំឱ្យសំឡេងជាន់គ្នា
         if i + 1 < len(srt_items) and srt_items[i + 1][0] > start_sec:
             max_playable_sec = max(0.55, (srt_items[i + 1][0] - start_sec) - 0.04)
         else:
@@ -774,7 +755,7 @@ def _synthesize_dubbed_track(srt_items, total_duration_sec, voice_choice, work_d
         progress_cb(0.75, desc="🎚️ កំពុងលាយ និងតម្រៀបសំឡេងឱ្យត្រូវតាមម៉ោង...")
 
     decode_tasks = list(zip(downloaded_paths, decode_meta))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         results = list(executor.map(_process_decoded_clip_worker, decode_tasks))
 
     ready_arrays = [(st, arr) for st, arr in zip(start_times, results) if arr is not None and len(arr) > 0]
@@ -803,7 +784,7 @@ def _render_final_video(video_path, voice_mp3, clean_srt_path, orig_vol, burn_su
     elif sys.platform == "darwin":
         vcodec_args = ["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"]
     else:
-        vcodec_args = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-threads", "0", "-pix_fmt", "yuv420p"]
+        vcodec_args = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-threads", "2", "-pix_fmt", "yuv420p"]
 
     def _build_cmd(video_codec, video_filter):
         if has_orig_audio:
@@ -840,7 +821,7 @@ def _render_final_video(video_path, voice_mp3, clean_srt_path, orig_vol, burn_su
     res = subprocess.run(_build_cmd(vcodec_args, vf_args), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
     if not os.path.exists(out_mp4_path) or os.path.getsize(out_mp4_path) < 1000:
-        cpu_codec = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-threads", "0", "-pix_fmt", "yuv420p"]
+        cpu_codec = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-threads", "2", "-pix_fmt", "yuv420p"]
         simple_vf = []
         if vf_args:
             esc_srt = os.path.abspath(clean_srt_path).replace("\\", "/").replace(":", "\\:").replace("'", "'\\''")
@@ -898,7 +879,7 @@ def one_click_auto_dub(
                 samples_16k = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32)
 
             if progress_cb:
-                progress_cb(0.22, desc="⚡ កំពុងស្តាប់ និងបំបែកឃ្លានិយាយ (Whisper AI)...")
+                progress_cb(0.22, desc="⚡ កំពុងស្តាប់ និងបំបែកឃ្លានិយាយ (Whisper Fast)...")
 
             model = _get_whisper_model()
             lang_arg = None if (not src_lang or src_lang == "auto") else src_lang
@@ -908,7 +889,7 @@ def one_click_auto_dub(
                 extracted_wav,
                 language=lang_arg,
                 initial_prompt=init_prompt,
-                beam_size=2,
+                beam_size=1,
                 best_of=1,
                 condition_on_previous_text=False,
                 vad_filter=True,
