@@ -6,6 +6,7 @@ import json
 import time
 import uuid
 import wave
+import random
 import shutil
 import asyncio
 import datetime
@@ -44,6 +45,11 @@ _LAST_TTS_ERROR = ""
 _LAST_TRANSLATE_ERROR = ""
 LATEST_JOB_FILE = os.path.abspath("output/latest_video_job.json")
 
+_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+)
+
 
 class KeepMacAwake:
     """ការពារកុំឱ្យ MacBook ចូល Sleep ពេលកំពុងបកប្រែ បង្កើតសំឡេង ឬ Render វីដេអូ"""
@@ -73,7 +79,7 @@ def _save_job_state(state_dict):
 
 
 def get_latest_video_job():
-    """អានលទ្ធផលវីដេអូចុងក្រោយបំផុត (ប្រើសម្រាប់ទាញយកមកបង្ហាញវិញពេល Lock Screen ហើយបើកមកវិញ)"""
+    """អានលទ្ធផលវីដេអូចុងក្រោយបំផុត"""
     if not os.path.exists(LATEST_JOB_FILE):
         return None
     try:
@@ -83,15 +89,16 @@ def get_latest_video_job():
         return None
 
 
+# (voice_name, pitch_hz, base_rate_pct, label)
 CHARACTER_PRESETS = {
     "male": ("km-KH-PisethNeural", 0, 2, "ប្រុស"),
     "female": ("km-KH-SreymomNeural", 0, 2, "ស្រី"),
-    "elder_male": ("km-KH-PisethNeural", -10, -2, "តួចាស់"),
-    "villain_male": ("km-KH-PisethNeural", -7, 4, "តួអាក្រក់"),
-    "young_male": ("km-KH-PisethNeural", 8, 5, "យុវជន"),
-    "young_female": ("km-KH-SreymomNeural", 10, 4, "ក្មេងស្រី"),
-    "elder_female": ("km-KH-SreymomNeural", -7, -2, "ស្រ្តីចំណាស់"),
-    "narrator": ("km-KH-PisethNeural", -2, 3, "អ្នកនិទាន"),
+    "elder_male": ("km-KH-PisethNeural", -16, -2, "តួចាស់"),
+    "villain_male": ("km-KH-PisethNeural", -12, 4, "តួអាក្រក់"),
+    "young_male": ("km-KH-PisethNeural", 14, 5, "យុវជន"),
+    "young_female": ("km-KH-SreymomNeural", 16, 4, "ក្មេងស្រី"),
+    "elder_female": ("km-KH-SreymomNeural", -12, -2, "ស្រ្តីចំណាស់"),
+    "narrator": ("km-KH-PisethNeural", -4, 3, "អ្នកនិទាន"),
 }
 
 SPEAKER_TAG_PATTERNS = [
@@ -110,11 +117,12 @@ def _get_whisper_model():
     global _WHISPER_MODEL
     if _WHISPER_MODEL is None:
         cpu_count = os.cpu_count() or 4
+        # "base" ផ្តល់ភាពត្រឹមត្រូវលើភាសាចិនខ្ពស់ជាង "tiny" ខ្លាំង និងនៅតែលឿនលើ CPU (int8)
         _WHISPER_MODEL = WhisperModel(
-            "tiny",
+            "base",
             device="cpu",
             compute_type="int8",
-            cpu_threads=cpu_count
+            cpu_threads=cpu_count,
         )
     return _WHISPER_MODEL
 
@@ -172,7 +180,17 @@ def _number_to_khmer_words(num_str):
     return " ".join(digits[int(ch)] for ch in clean_num)
 
 
-def _apply_khmer_script_rules(text):
+def _clean_khmer_subtitle_text(text):
+    """សម្អាតអត្ថបទខ្មែរសម្រាប់ដាក់លើអក្សររត់ SRT (រក្សាអក្ខរាវិរុទ្ធ និងវណ្ណយុត្តិត្រឹមត្រូវ)"""
+    if not text:
+        return ""
+    res = re.sub(r'\s+', ' ', text).strip()
+    res = res.replace(" ,", ",").replace(" ។", "។").replace(" ?", "?")
+    return res
+
+
+def _prepare_smooth_khmer_tts(text):
+    """បំប្លែងអក្សរខ្មែរទៅជាសំនៀងអានរលូនសម្រាប់ AI Voice តែប៉ុណ្ណោះ"""
     if not text:
         return ""
     res = text.strip()
@@ -196,13 +214,10 @@ def _apply_khmer_script_rules(text):
 
     res = re.sub(r'[។៕៖ៗ\?\!\,\.\;\:\"\'\(\)\[\]\{\}]+', ' ', res)
     res = re.sub(r'[0-9០-៩]+', lambda m: f" {_number_to_khmer_words(m.group(0))} ", res)
-    return re.sub(r'\s+', ' ', res).strip()
-
-
-def _prepare_smooth_khmer_tts(text):
-    cleaned = _apply_khmer_script_rules(text)
+    cleaned = re.sub(r'\s+', ' ', res).strip()
     if not cleaned:
         return ""
+
     for w in [" តែ ", " ព្រោះ ", " ចឹង ", " ហើយ ", " ប៉ុន្តែ ", " ដូច្នេះ ", " អញ្ចឹង "]:
         cleaned = cleaned.replace(w, f",{w}")
     words = cleaned.split(" ")
@@ -233,56 +248,119 @@ def _contains_khmer(text):
 
 
 def _estimate_segment_gender(samples_16k, sample_rate, start_sec, end_sec):
-    """វិភាគសំឡេងប្រុស/ស្រីដោយ FFT Vectorized"""
+    """វិភាគសំឡេងប្រុស/ស្រីដោយប្រើ Median F0 ឆ្លងកាត់ច្រើន Frame ដើម្បីកុំឱ្យលោតភេទខុស"""
     try:
         s_idx = max(0, min(len(samples_16k), int(start_sec * sample_rate)))
         e_idx = max(s_idx, min(len(samples_16k), int(end_sec * sample_rate)))
-        seg = samples_16k[s_idx : min(e_idx, s_idx + int(sample_rate * 1.5))]
-        if len(seg) < int(sample_rate * 0.15):
+        seg = samples_16k[s_idx:min(e_idx, s_idx + int(sample_rate * 2.5))]
+        frame_len = int(sample_rate * 0.04)  # 40ms
+        hop_len = int(sample_rate * 0.02)    # 20ms
+        if len(seg) < frame_len * 2:
             return "female"
 
-        seg = seg - np.mean(seg)
-        if np.max(np.abs(seg)) < 100.0:
+        min_lag = max(1, sample_rate // 270)
+        max_lag = max(min_lag + 1, sample_rate // 85)
+        f0_estimates = []
+
+        for pos in range(0, len(seg) - frame_len, hop_len):
+            frame = seg[pos:pos + frame_len]
+            frame = frame - np.mean(frame)
+            rms = float(np.sqrt(np.mean(frame * frame)))
+            if rms < 180.0:
+                continue
+            windowed = frame * np.hanning(frame_len)
+            f = np.fft.rfft(windowed, n=2 * frame_len)
+            acf = np.fft.irfft(f * np.conj(f))[:frame_len]
+            if acf[0] <= 0:
+                continue
+            acf_norm = acf / acf[0]
+            peak_idx = min_lag + int(np.argmax(acf_norm[min_lag:max_lag]))
+            if acf_norm[peak_idx] > 0.35:
+                f0_estimates.append(sample_rate / float(peak_idx))
+
+        if not f0_estimates:
             return "female"
-
-        n = len(seg)
-        f = np.fft.rfft(seg, n=2 * n)
-        acf = np.fft.irfft(f * np.conj(f))[:n]
-
-        min_lag = max(1, sample_rate // 300)
-        max_lag = min(n // 2, sample_rate // 80)
-        if max_lag <= min_lag:
-            return "female"
-
-        best_lag = min_lag + int(np.argmax(acf[min_lag:max_lag]))
-        f0 = sample_rate / float(best_lag)
-        return "male" if f0 < 168.0 else "female"
+        median_f0 = float(np.median(f0_estimates))
+        return "male" if median_f0 < 168.0 else "female"
     except Exception:
         return "female"
 
 
-def _get_edge_translate_token():
+def _google_batch_translate(texts, src_lang="auto"):
+    """
+    បកប្រែជាកញ្ចប់ (20 ឃ្លាក្នុង 1 Request) តាម Google Neural (POST)
+    ជួយឱ្យបកប្រែ ចិន -> ខ្មែរ បានត្រឹមត្រូវខ្ពស់ និងគ្មាន Error 'TooMany'
+    """
+    if not texts:
+        return []
+    global _LAST_TRANSLATE_ERROR
+
+    sl_map = {"zh": "zh-CN", "zh-Hans": "zh-CN", "zh-Hant": "zh-TW", "auto": "auto"}
+    sl = sl_map.get(src_lang, src_lang)
+
+    # ប្រើសញ្ញាសម្គាល់ [#i#] ដើម្បីរក្សាលំដាប់ឃ្លាឱ្យត្រូវ 100% ពេលបកប្រែម្តងច្រើនឃ្លា
+    tagged_lines = []
+    for idx, t in enumerate(texts):
+        clean_t = re.sub(r'\s+', ' ', (t or "")).strip()
+        tagged_lines.append(f"[#{idx}#] {clean_t}")
+    joined_payload = "\n".join(tagged_lines)
+
+    url = (
+        f"https://translate.googleapis.com/translate_a/single"
+        f"?client=gtx&sl={urllib.parse.quote(sl)}&tl=km&dt=t"
+    )
+    post_data = urllib.parse.urlencode({"q": joined_payload}).encode("utf-8")
+
     for attempt in range(3):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=post_data,
+                headers={
+                    "User-Agent": _BROWSER_UA,
+                    "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=25, context=_SSL_CTX) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+
+            full_translated = "".join(part[0] for part in (raw[0] or []) if part and part[0])
+            # បំបែកត្រឡប់តាមសញ្ញាសម្គាល់ [#i#]
+            result_map = {}
+            parts = re.split(r'\[\s*#\s*(\d+)\s*#\s*\]', full_translated)
+            for p_idx in range(1, len(parts) - 1, 2):
+                line_num = int(parts[p_idx])
+                line_val = parts[p_idx + 1].strip()
+                result_map[line_num] = line_val
+
+            if len(result_map) >= max(1, int(len(texts) * 0.8)):
+                return [result_map.get(i, "") for i in range(len(texts))]
+        except Exception as e:
+            _LAST_TRANSLATE_ERROR = f"GoogleGTX: {type(e).__name__} - {e}"
+            time.sleep(0.8 * (attempt + 1) + random.uniform(0.1, 0.4))
+
+    return []
+
+
+def _get_edge_translate_token():
+    for attempt in range(2):
         try:
             auth_req = urllib.request.Request(
                 "https://edge.microsoft.com/translate/auth",
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 Edg/125.0.0.0"
-                }
+                headers={"User-Agent": _BROWSER_UA},
             )
-            with urllib.request.urlopen(auth_req, timeout=15, context=_SSL_CTX) as resp:
+            with urllib.request.urlopen(auth_req, timeout=12, context=_SSL_CTX) as resp:
                 tok = resp.read().decode("utf-8").strip()
                 if tok:
                     return tok
         except Exception as e:
             global _LAST_TRANSLATE_ERROR
             _LAST_TRANSLATE_ERROR = f"EdgeAuth: {type(e).__name__} - {e}"
-            time.sleep(0.4 * (attempt + 1))
+            time.sleep(0.5 * (attempt + 1))
     return ""
 
 
 def _microsoft_edge_translate(texts, src_lang="auto", token=""):
-    """បកប្រែតាមរយៈ Microsoft Edge Translator (ឥតគិតថ្លៃ លឿន និងមិនជាប់ Google 429)"""
     if not texts:
         return []
     global _LAST_TRANSLATE_ERROR
@@ -290,12 +368,7 @@ def _microsoft_edge_translate(texts, src_lang="auto", token=""):
     if not tok:
         return []
 
-    sl_map = {
-        "zh": "zh-Hans",
-        "zh-CN": "zh-Hans",
-        "zh-TW": "zh-Hant",
-        "auto": ""
-    }
+    sl_map = {"zh": "zh-Hans", "zh-CN": "zh-Hans", "zh-TW": "zh-Hant", "auto": ""}
     sl = sl_map.get(src_lang, src_lang)
     from_param = f"&from={urllib.parse.quote(sl)}" if sl else ""
     url = f"https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=km{from_param}"
@@ -303,7 +376,7 @@ def _microsoft_edge_translate(texts, src_lang="auto", token=""):
     payload_items = [{"Text": (t or "").strip()} for t in texts]
     body = json.dumps(payload_items, ensure_ascii=False).encode("utf-8")
 
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             trans_req = urllib.request.Request(
                 url,
@@ -311,89 +384,89 @@ def _microsoft_edge_translate(texts, src_lang="auto", token=""):
                 headers={
                     "Authorization": f"Bearer {tok}",
                     "Content-Type": "application/json; charset=UTF-8",
-                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 Edg/125.0.0.0"
-                }
+                    "User-Agent": _BROWSER_UA,
+                },
             )
-            with urllib.request.urlopen(trans_req, timeout=25, context=_SSL_CTX) as resp2:
+            with urllib.request.urlopen(trans_req, timeout=20, context=_SSL_CTX) as resp2:
                 res_data = json.loads(resp2.read().decode("utf-8"))
 
             out_list = []
             for idx, item in enumerate(res_data):
-                orig_txt = (texts[idx] or "").strip()
-                if not orig_txt:
+                if not (texts[idx] or "").strip():
                     out_list.append("")
                     continue
                 translations = item.get("translations", [])
-                if translations:
-                    tr_txt = translations[0].get("text", "")
-                    out_list.append(_apply_khmer_script_rules(tr_txt))
-                else:
-                    out_list.append("")
+                out_list.append(translations[0].get("text", "").strip() if translations else "")
             return out_list
         except Exception as e:
             _LAST_TRANSLATE_ERROR = f"MS-Edge: {type(e).__name__} - {e}"
             tok = _get_edge_translate_token() or tok
-            time.sleep(0.5 * (attempt + 1))
+            time.sleep(0.7 * (attempt + 1))
 
     return []
 
 
 def _translate_to_khmer(texts, src_lang="auto"):
+    """បកប្រែពហុប្រព័ន្ធ (Google Neural Batch -> Edge Batch -> MyMemory) ការពារ Error TooMany"""
     if not texts:
         return []
     if src_lang == "km":
-        return [_apply_khmer_script_rules(t) for t in texts]
+        return [_clean_khmer_subtitle_text(t) for t in texts]
 
-    # ជម្រើសទី ១៖ Microsoft Edge Translator (ម្តង ២៥ ឃ្លា លឿន និងមិនជាប់ Google 429)
-    token = _get_edge_translate_token()
     translated_all = []
-    chunk_size = 25
-    ms_ok = True
+    chunk_size = 20
+    edge_token = ""
 
     for i in range(0, len(texts), chunk_size):
         chunk = texts[i:i + chunk_size]
-        res_chunk = _microsoft_edge_translate(chunk, src_lang=src_lang, token=token)
-        if len(res_chunk) == len(chunk) and any(_contains_khmer(x) for x in res_chunk):
-            translated_all.extend(res_chunk)
-        else:
-            ms_ok = False
-            break
 
-    if ms_ok and sum(1 for t in translated_all if _contains_khmer(t)) > 0:
-        return [trans if trans else _apply_khmer_script_rules(orig) for orig, trans in zip(texts, translated_all)]
+        # ជម្រើសទី ១៖ Google Neural Batch (ត្រឹមត្រូវបំផុតសម្រាប់ ចិន -> ខ្មែរ និងមិនងាយជាប់ Rate Limit)
+        res_chunk = _google_batch_translate(chunk, src_lang=src_lang)
 
-    # ជម្រើសទី ២ (បម្រុង)៖ MyMemory Translator
-    fallback_all = []
-    mm_src = "zh-CN" if src_lang in ("zh", "zh-CN", "auto") else src_lang
-    for orig in texts:
-        clean_src = (orig or "").strip()
-        if not clean_src:
-            fallback_all.append("")
-            continue
-        if _contains_khmer(clean_src) and not re.search(r'[A-Za-z\u4e00-\u9fff\u0e00-\u0e7f\uac00-\ud7af]', clean_src):
-            fallback_all.append(_apply_khmer_script_rules(clean_src))
-            continue
-        try:
-            mm_out = MyMemoryTranslator(source=mm_src, target="km-KH").translate(clean_src[:480])
-            fallback_all.append(_apply_khmer_script_rules(mm_out) if _contains_khmer(mm_out) else "")
-            time.sleep(0.25)
-        except Exception as e_mm:
-            global _LAST_TRANSLATE_ERROR
-            _LAST_TRANSLATE_ERROR = f"MyMemory: {type(e_mm).__name__} - {e_mm}"
-            fallback_all.append("")
+        # ជម្រើសទី ២៖ Microsoft Edge Batch (បម្រុងពេល Google ជាប់បណ្តោះអាសន្ន)
+        if len(res_chunk) != len(chunk) or not any(_contains_khmer(x) for x in res_chunk):
+            if not edge_token:
+                edge_token = _get_edge_translate_token()
+            res_chunk = _microsoft_edge_translate(chunk, src_lang=src_lang, token=edge_token)
 
-    if sum(1 for t in fallback_all if _contains_khmer(t)) == 0:
+        # ជម្រើសទី ៣៖ MyMemory (ប្រើតែពេលទាំងពីរខាងលើបរាជ័យ ដោយបញ្ចូលឃ្លាជាកញ្ចប់តូច)
+        if len(res_chunk) != len(chunk) or not any(_contains_khmer(x) for x in res_chunk):
+            res_chunk = []
+            mm_src = "zh-CN" if src_lang in ("zh", "zh-CN", "auto") else src_lang
+            for orig in chunk:
+                clean_src = (orig or "").strip()
+                if not clean_src:
+                    res_chunk.append("")
+                    continue
+                try:
+                    mm_out = MyMemoryTranslator(source=mm_src, target="km-KH").translate(clean_src[:450])
+                    res_chunk.append(mm_out if _contains_khmer(mm_out) else "")
+                    time.sleep(0.6)
+                except Exception as e_mm:
+                    global _LAST_TRANSLATE_ERROR
+                    _LAST_TRANSLATE_ERROR = f"MyMemory: {type(e_mm).__name__}"
+                    res_chunk.append("")
+                    break  # ឈប់ភ្លាមបើ MyMemory ជាប់ TooMany ដើម្បីកុំឱ្យគាំងយូរ
+
+        for orig, trans in zip(chunk, res_chunk if len(res_chunk) == len(chunk) else [""] * len(chunk)):
+            final_line = _clean_khmer_subtitle_text(trans if _contains_khmer(trans) else orig)
+            translated_all.append(final_line)
+
+        if i + chunk_size < len(texts):
+            time.sleep(0.35)
+
+    if sum(1 for t in translated_all if _contains_khmer(t)) == 0:
         sample_src = texts[0][:60] if texts else ""
         detail = f" | មូលហេតុ៖ {_LAST_TRANSLATE_ERROR}" if _LAST_TRANSLATE_ERROR else ""
         raise RuntimeError(
-            f"មិនអាចបកប្រែអត្ថបទទៅជាភាសាខ្មែរបានទេ! សូមពិនិត្យការតភ្ជាប់អ៊ីនធឺណិតរបស់អ្នក (អត្ថបទដើម៖ '{sample_src}'{detail})"
+            f"មិនអាចបកប្រែអត្ថបទទៅជាភាសាខ្មែរបានទេ! សូមពិនិត្យអ៊ីនធឺណិតរបស់អ្នក (អត្ថបទដើម៖ '{sample_src}'{detail})"
         )
 
-    return [trans if trans else _apply_khmer_script_rules(orig) for orig, trans in zip(texts, fallback_all)]
+    return translated_all
 
 
 def _merge_close_whisper_segments(raw_segments):
-    """ផ្គុំឃ្លានិយាយជាប់ៗគ្នា ដើម្បីកាត់បន្ថយចំនួនឃ្លា និងឱ្យសំឡេងនិយាយហូរល្អ"""
+    """ផ្គុំឃ្លានិយាយជាប់ៗគ្នា ដើម្បីឱ្យបកប្រែបានន័យពេញលេញ និងកាត់បន្ថយចំនួន Request"""
     merged = []
     for seg in raw_segments:
         txt = (seg.text or "").strip()
@@ -405,7 +478,7 @@ def _merge_close_whisper_segments(raw_segments):
             merged
             and (st - merged[-1][1]) < 0.45
             and (en - merged[-1][0]) < 8.5
-            and len(merged[-1][2]) < 105
+            and len(merged[-1][2]) < 110
         ):
             prev_st, _, prev_txt = merged[-1]
             merged[-1] = (prev_st, en, f"{prev_txt} {txt}")
@@ -466,31 +539,49 @@ def _resolve_video_voice_role(voice_choice, tag_role):
     return "female"
 
 
-async def _download_single_tts_async(sem, idx, text, voice_name, rate_str, raw_mp3):
+def _estimate_target_tts_rate(khmer_text, max_sec, base_rate):
+    """គណនាល្បឿននិយាយ AI ជាមុនឱ្យសមាមាត្រនឹងម៉ោង SRT ដើម្បីកុំឱ្យដាច់ពាក្យចុងប្រយោគ"""
+    if max_sec <= 0.3:
+        return base_rate
+    # ជាមធ្យម Khmer Neural TTS អានបាន ~13.5 តួអក្សរក្នុង 1 វិនាទី
+    est_duration = len(khmer_text) / 13.5
+    if est_duration <= max_sec * 0.92:
+        return base_rate
+    ratio = est_duration / max_sec
+    extra_pct = int(round((ratio - 1.0) * 95))
+    return max(-10, min(35, base_rate + extra_pct))
+
+
+async def _download_single_tts_async(sem, text, voice_name, rate_str, pitch_str, raw_mp3):
     global _LAST_TTS_ERROR
     async with sem:
+        # បន្ថែម Jitter បន្តិចដើម្បីកុំឱ្យ Request បុកទៅ Bing ព្រមគ្នាពេក (ការពារ HTTP 429)
+        await asyncio.sleep(random.uniform(0.03, 0.18))
         for attempt in range(4):
             use_rate = rate_str if attempt < 2 else "+0%"
+            use_pitch = pitch_str if attempt < 2 else "+0Hz"
             try:
-                if use_rate and use_rate != "+0%":
-                    communicate = edge_tts.Communicate(text, voice_name, rate=use_rate)
-                else:
-                    communicate = edge_tts.Communicate(text, voice_name)
+                communicate = edge_tts.Communicate(
+                    text,
+                    voice_name,
+                    rate=use_rate,
+                    pitch=use_pitch,
+                )
                 await communicate.save(raw_mp3)
                 if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) > 100:
                     return raw_mp3
             except Exception as err:
                 _LAST_TTS_ERROR = f"{type(err).__name__}: {err}"
-            await asyncio.sleep(0.25 * (attempt + 1))
+            await asyncio.sleep(0.5 * (attempt + 1) + random.uniform(0.1, 0.4))
     return None
 
 
 async def _download_batch_tts_async(download_jobs):
-    """ទាញសំឡេង Neural ១២ ឃ្លាព្រមគ្នាក្នុង Event Loop តែមួយ"""
-    sem = asyncio.Semaphore(12)
+    """ទាញសំឡេង Neural ម្តង 5 ឃ្លាដោយមានលំនឹង ការពារ Error 429 TooMany"""
+    sem = asyncio.Semaphore(5)
     coros = [
-        _download_single_tts_async(sem, idx, text, voice_name, rate_str, raw_mp3)
-        for (idx, text, voice_name, rate_str, raw_mp3) in download_jobs
+        _download_single_tts_async(sem, text, voice_name, rate_str, pitch_str, raw_mp3)
+        for (_, text, voice_name, rate_str, pitch_str, raw_mp3) in download_jobs
     ]
     return await asyncio.gather(*coros)
 
@@ -515,30 +606,32 @@ def _decode_mp3_to_mono_44k(mp3_path):
         except Exception:
             pass
 
-    res = subprocess.run([
-        FFMPEG_EXE, "-y", "-i", mp3_path,
-        "-f", "f32le", "-acodec", "pcm_f32le", "-ar", "44100", "-ac", "1", "pipe:1"
-    ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    res = subprocess.run(
+        [
+            FFMPEG_EXE, "-y", "-i", mp3_path,
+            "-f", "f32le", "-acodec", "pcm_f32le", "-ar", "44100", "-ac", "1", "pipe:1",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
     if res.stdout:
         return np.frombuffer(res.stdout, dtype=np.float32).copy()
     return np.zeros(0, dtype=np.float32)
 
 
 def _time_stretch_to_fit(samples, max_sec, sr=44100):
-    """បង្កើនល្បឿនសំឡេងឱ្យចប់ទាន់ម៉ោង SRT ដោយមិនកាត់ពាក្យ និងមិនប្តូរសំនៀង (Pitch)"""
+    """សម្រួលល្បឿនសំឡេងឱ្យចប់ទាន់ម៉ោង SRT ដោយរក្សាសំនៀងដើម (Pitch) ឥតប្រែប្រួល"""
     current_sec = len(samples) / float(sr)
     if current_sec <= max_sec or max_sec <= 0.2:
         return samples
 
-    speed_ratio = (current_sec / max_sec) * 1.02
-    speed_ratio = min(speed_ratio, 1.48)
-
+    speed_ratio = min((current_sec / max_sec) * 1.02, 1.65)
     pcm16 = (np.clip(samples, -0.98, 0.98) * 32767.0).astype(np.int16)
     cmd = [
         FFMPEG_EXE, "-y",
         "-f", "s16le", "-ar", str(sr), "-ac", "1", "-i", "pipe:0",
         "-filter:a", f"atempo={speed_ratio:.4f}",
-        "-f", "f32le", "-ar", str(sr), "-ac", "1", "pipe:1"
+        "-f", "f32le", "-ar", str(sr), "-ac", "1", "pipe:1",
     ]
     res = subprocess.run(cmd, input=pcm16.tobytes(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if res.stdout:
@@ -549,7 +642,7 @@ def _time_stretch_to_fit(samples, max_sec, sr=44100):
 
 
 def _process_decoded_clip_worker(args):
-    raw_mp3, preset_pitch, max_playable_sec = args
+    raw_mp3, max_playable_sec = args
     if not raw_mp3 or not os.path.exists(raw_mp3):
         return None
 
@@ -564,17 +657,9 @@ def _process_decoded_clip_worker(args):
 
     active = np.where(np.abs(samples) > 0.008)[0]
     if len(active) > 0:
-        s_idx = max(0, int(active[0]) - 660)
-        e_idx = min(len(samples), int(active[-1]) + 1100)
+        s_idx = max(0, int(active[0]) - 550)
+        e_idx = min(len(samples), int(active[-1]) + 900)
         samples = samples[s_idx:e_idx]
-
-    if preset_pitch != 0 and len(samples) > 20:
-        pitch_factor = max(0.88, min(1.12, 1.0 + (preset_pitch * 0.006)))
-        new_len = int(len(samples) / pitch_factor)
-        if new_len > 20:
-            old_x = np.linspace(0.0, 1.0, len(samples), dtype=np.float32)
-            new_x = np.linspace(0.0, 1.0, new_len, dtype=np.float32)
-            samples = np.interp(new_x, old_x, samples).astype(np.float32)
 
     if max_playable_sec is not None:
         max_samples = int(max_playable_sec * 44100)
@@ -590,7 +675,7 @@ def _process_decoded_clip_worker(args):
     fi = min(len(samples), 660)
     if fi > 1:
         samples[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
-    fo = min(len(samples), 1540)
+    fo = min(len(samples), 1320)
     if fo > 1:
         samples[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
 
@@ -628,11 +713,15 @@ def _build_mastered_mp3_from_timeline(timed_arrays, total_sec, work_dir, out_mp3
         "acompressor=threshold=-18dB:ratio=2.5:attack=15:release=120:makeup=2,"
         "alimiter=limit=0.92"
     )
-    subprocess.run([
-        FFMPEG_EXE, "-y", "-i", merged_wav,
-        "-af", mastering_af,
-        "-ac", "2", "-ar", "44100", "-b:a", "192k", out_mp3_path
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        [
+            FFMPEG_EXE, "-y", "-i", merged_wav,
+            "-af", mastering_af,
+            "-ac", "2", "-ar", "44100", "-b:a", "192k", out_mp3_path,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
     if not os.path.exists(out_mp3_path):
         raise RuntimeError("បរាជ័យក្នុងការរក្សាទុកឯកសារសំឡេង MP3!")
@@ -651,26 +740,29 @@ def _synthesize_dubbed_track(srt_items, total_duration_sec, voice_choice, work_d
         if not normalized_for_tts:
             continue
 
+        # ទុកចន្លោះសុវត្ថិភាព 0.04s មុនឃ្លាបន្ទាប់ ដើម្បីកុំឱ្យសំឡេងជាន់គ្នា
         if i + 1 < len(srt_items) and srt_items[i + 1][0] > start_sec:
-            max_playable_sec = max(0.60, (srt_items[i + 1][0] - start_sec) + 0.12)
+            max_playable_sec = max(0.55, (srt_items[i + 1][0] - start_sec) - 0.04)
         else:
-            max_playable_sec = max(0.60, (end_sec - start_sec) + 1.0)
+            max_playable_sec = max(0.55, min(total_duration_sec - start_sec, (end_sec - start_sec) + 0.8))
 
-        voice_name, preset_pitch, preset_rate, _ = CHARACTER_PRESETS.get(
+        voice_name, preset_pitch_hz, preset_rate, _ = CHARACTER_PRESETS.get(
             role_key, CHARACTER_PRESETS["female"]
         )
-        rate_str = f"{preset_rate:+d}%"
+        smart_rate = _estimate_target_tts_rate(normalized_for_tts, max_playable_sec, preset_rate)
+        rate_str = f"{smart_rate:+d}%"
+        pitch_str = f"{preset_pitch_hz:+d}Hz"
         raw_mp3 = os.path.join(work_dir, f"raw_{idx}.mp3")
 
-        download_jobs.append((idx, normalized_for_tts, voice_name, rate_str, raw_mp3))
-        decode_meta.append((preset_pitch, max_playable_sec))
+        download_jobs.append((idx, normalized_for_tts, voice_name, rate_str, pitch_str, raw_mp3))
+        decode_meta.append(max_playable_sec)
         start_times.append(start_sec)
 
     if not download_jobs:
         raise RuntimeError("មិនមានអត្ថបទខ្មែរសម្រាប់បង្កើតសំឡេងទេ!")
 
     if progress_cb:
-        progress_cb(0.55, desc=f"🗣️ កំពុងទាញសំឡេង Neural ល្បឿនលឿន ({len(download_jobs)} ឃ្លា)...")
+        progress_cb(0.55, desc=f"🗣️ កំពុងទាញសំឡេង Neural ({len(download_jobs)} ឃ្លា)...")
 
     loop = asyncio.new_event_loop()
     try:
@@ -679,12 +771,9 @@ def _synthesize_dubbed_track(srt_items, total_duration_sec, voice_choice, work_d
         loop.close()
 
     if progress_cb:
-        progress_cb(0.75, desc="🎚️ កំពុងលាយ និងតម្រៀបសំឡេងក្នុង RAM...")
+        progress_cb(0.75, desc="🎚️ កំពុងលាយ និងតម្រៀបសំឡេងឱ្យត្រូវតាមម៉ោង...")
 
-    decode_tasks = [
-        (mp3_path, p_pitch, max_sec)
-        for mp3_path, (p_pitch, max_sec) in zip(downloaded_paths, decode_meta)
-    ]
+    decode_tasks = list(zip(downloaded_paths, decode_meta))
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
         results = list(executor.map(_process_decoded_clip_worker, decode_tasks))
 
@@ -703,7 +792,7 @@ def _render_final_video(video_path, voice_mp3, clean_srt_path, orig_vol, burn_su
     if burn_sub and clean_srt_path and os.path.exists(clean_srt_path) and os.path.getsize(clean_srt_path) > 5:
         esc_srt = os.path.abspath(clean_srt_path).replace("\\", "/").replace(":", "\\:").replace("'", "'\\''")
         style = (
-            "FontName=Kantumruy Pro,FontSize=17,PrimaryColour=&H00FFFFFF,"
+            "FontName=Kantumruy Pro,FontSize=18,PrimaryColour=&H00FFFFFF,"
             "OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=1,"
             "Outline=2,Shadow=1,MarginV=26,Alignment=2"
         )
@@ -734,7 +823,7 @@ def _render_final_video(video_path, voice_mp3, clean_srt_path, orig_vol, burn_su
                 *video_filter,
                 *video_codec,
                 "-c:a", "aac", "-b:a", "192k",
-                "-shortest", out_mp4_path
+                "-shortest", out_mp4_path,
             ]
         return [
             FFMPEG_EXE, "-y",
@@ -745,7 +834,7 @@ def _render_final_video(video_path, voice_mp3, clean_srt_path, orig_vol, burn_su
             *video_filter,
             *video_codec,
             "-c:a", "aac", "-b:a", "192k",
-            "-shortest", out_mp4_path
+            "-shortest", out_mp4_path,
         ]
 
     res = subprocess.run(_build_cmd(vcodec_args, vf_args), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -770,7 +859,7 @@ def one_click_auto_dub(
     voice_choice="Auto ប្រុស/ស្រី (ស្វ័យប្រវត្តិ)",
     orig_vol=0.25,
     burn_sub=True,
-    progress_cb=None
+    progress_cb=None,
 ):
     if not video_path or not os.path.exists(video_path):
         raise RuntimeError("រកមិនឃើញឯកសារវីដេអូទេ!")
@@ -781,130 +870,140 @@ def one_click_auto_dub(
         os.makedirs(work_dir, exist_ok=True)
         os.makedirs("output", exist_ok=True)
 
-        _save_job_state({"job_id": job_id, "status": "running", "step": "extracting_audio"})
+        try:
+            _save_job_state({"job_id": job_id, "status": "running", "step": "extracting_audio"})
 
-        video_dur = _get_media_duration(video_path)
-        if video_dur <= 0:
-            video_dur = 10.0
+            video_dur = _get_media_duration(video_path)
+            if video_dur <= 0:
+                video_dur = 10.0
 
-        if progress_cb:
-            progress_cb(0.10, desc="🎧 កំពុងទាញយកសំឡេងចេញពីវីដេអូ...")
+            if progress_cb:
+                progress_cb(0.10, desc="🎧 កំពុងទាញយកសំឡេងចេញពីវីដេអូ...")
 
-        extracted_wav = os.path.join(work_dir, "extracted_16k.wav")
-        subprocess.run([
-            FFMPEG_EXE, "-y", "-i", video_path,
-            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", extracted_wav
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            extracted_wav = os.path.join(work_dir, "extracted_16k.wav")
+            subprocess.run(
+                [
+                    FFMPEG_EXE, "-y", "-i", video_path,
+                    "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", extracted_wav,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
 
-        if not os.path.exists(extracted_wav):
-            raise RuntimeError("វីដេអូនេះមិនមានសំឡេងនិយាយសម្រាប់បកប្រែទេ!")
+            if not os.path.exists(extracted_wav):
+                raise RuntimeError("វីដេអូនេះមិនមានសំឡេងនិយាយសម្រាប់បកប្រែទេ!")
 
-        with wave.open(extracted_wav, "rb") as wf:
-            sr_16k = wf.getframerate()
-            samples_16k = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32)
+            with wave.open(extracted_wav, "rb") as wf:
+                sr_16k = wf.getframerate()
+                samples_16k = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32)
 
-        if progress_cb:
-            progress_cb(0.22, desc="⚡ កំពុងស្តាប់ និងបំបែកឃ្លានិយាយ (Whisper Turbo)...")
+            if progress_cb:
+                progress_cb(0.22, desc="⚡ កំពុងស្តាប់ និងបំបែកឃ្លានិយាយ (Whisper AI)...")
 
-        model = _get_whisper_model()
-        lang_arg = None if (not src_lang or src_lang == "auto") else src_lang
-        segments_gen, _ = model.transcribe(
-            extracted_wav,
-            language=lang_arg,
-            beam_size=1,
-            best_of=1,
-            condition_on_previous_text=False,
-            vad_filter=True,
-            vad_parameters=dict(min_silence_duration_ms=550, speech_pad_ms=150)
-        )
-        merged_segments = _merge_close_whisper_segments(list(segments_gen))
-        if not merged_segments:
-            raise RuntimeError("រកមិនឃើញសំឡេងមនុស្សនិយាយក្នុងវីដេអូនេះទេ!")
+            model = _get_whisper_model()
+            lang_arg = None if (not src_lang or src_lang == "auto") else src_lang
+            init_prompt = "以下是普通话的句子，请使用简体中文和标点符号。" if lang_arg in (None, "zh", "zh-CN") else None
 
-        if progress_cb:
-            progress_cb(0.42, desc=f"🌏 កំពុងបកប្រែ {len(merged_segments)} ឃ្លាទៅជាភាសាខ្មែរ...")
+            segments_gen, _ = model.transcribe(
+                extracted_wav,
+                language=lang_arg,
+                initial_prompt=init_prompt,
+                beam_size=2,
+                best_of=1,
+                condition_on_previous_text=False,
+                vad_filter=True,
+                vad_parameters=dict(min_silence_duration_ms=500, speech_pad_ms=150),
+            )
+            merged_segments = _merge_close_whisper_segments(list(segments_gen))
+            if not merged_segments:
+                raise RuntimeError("រកមិនឃើញសំឡេងមនុស្សនិយាយក្នុងវីដេអូនេះទេ!")
 
-        source_texts = [seg[2] for seg in merged_segments]
-        khmer_texts = _translate_to_khmer(source_texts, src_lang=src_lang)
+            if progress_cb:
+                progress_cb(0.42, desc=f"🌏 កំពុងបកប្រែ {len(merged_segments)} ឃ្លាទៅជាភាសាខ្មែរ...")
 
-        use_fixed_male = "ប្រុស" in voice_choice and "Auto" not in voice_choice
-        use_fixed_female = "ស្រី" in voice_choice and "Auto" not in voice_choice
+            source_texts = [seg[2] for seg in merged_segments]
+            khmer_texts = _translate_to_khmer(source_texts, src_lang=src_lang)
 
-        srt_items = []
-        tagged_blocks = []
-        clean_blocks = []
-        block_idx = 1
+            use_fixed_male = "ប្រុស" in voice_choice and "Auto" not in voice_choice
+            use_fixed_female = "ស្រី" in voice_choice and "Auto" not in voice_choice
 
-        for (st, en, _), km_txt in zip(merged_segments, khmer_texts):
-            clean_km = _strip_speaker_tags(km_txt)
-            if not clean_km:
-                continue
+            srt_items = []
+            tagged_blocks = []
+            clean_blocks = []
+            block_idx = 1
 
-            if use_fixed_male:
-                role_key = "male"
-            elif use_fixed_female:
-                role_key = "female"
-            else:
-                role_key = _estimate_segment_gender(samples_16k, sr_16k, st, en)
+            for (st, en, _), km_txt in zip(merged_segments, khmer_texts):
+                clean_km = _clean_khmer_subtitle_text(_strip_speaker_tags(km_txt))
+                if not clean_km:
+                    continue
 
-            tag_label = "[ប្រុស]" if role_key == "male" else "[ស្រី]"
-            ts_line = f"{_format_srt_timestamp(st)} --> {_format_srt_timestamp(en)}"
+                if use_fixed_male:
+                    role_key = "male"
+                elif use_fixed_female:
+                    role_key = "female"
+                else:
+                    role_key = _estimate_segment_gender(samples_16k, sr_16k, st, en)
 
-            srt_items.append((st, en, role_key, clean_km))
-            tagged_blocks.append(f"{block_idx}\n{ts_line}\n{tag_label} {clean_km}")
-            clean_blocks.append(f"{block_idx}\n{ts_line}\n{clean_km}")
-            block_idx += 1
+                tag_label = "[ប្រុស]" if role_key == "male" else "[ស្រី]"
+                ts_line = f"{_format_srt_timestamp(st)} --> {_format_srt_timestamp(en)}"
 
-        if not srt_items:
-            raise RuntimeError("មិនអាចបង្កើតអត្ថបទបកប្រែខ្មែរបានទេ!")
+                srt_items.append((st, en, role_key, clean_km))
+                tagged_blocks.append(f"{block_idx}\n{ts_line}\n{tag_label} {clean_km}")
+                clean_blocks.append(f"{block_idx}\n{ts_line}\n{clean_km}")
+                block_idx += 1
 
-        tagged_srt_text = "\n\n".join(tagged_blocks) + "\n"
-        clean_srt_text = "\n\n".join(clean_blocks) + "\n"
+            if not srt_items:
+                raise RuntimeError("មិនអាចបង្កើតអត្ថបទបកប្រែខ្មែរបានទេ!")
 
-        out_srt = os.path.abspath(f"output/khmer_sub_{job_id}.srt")
-        with open(out_srt, "w", encoding="utf-8") as f:
-            f.write(clean_srt_text)
+            tagged_srt_text = "\n\n".join(tagged_blocks) + "\n"
+            clean_srt_text = "\n\n".join(clean_blocks) + "\n"
 
-        _save_job_state({"job_id": job_id, "status": "running", "step": "synthesizing_voice"})
+            out_srt = os.path.abspath(f"output/khmer_sub_{job_id}.srt")
+            with open(out_srt, "w", encoding="utf-8") as f:
+                f.write(clean_srt_text)
 
-        out_mp3 = os.path.abspath(f"output/khmer_dub_{job_id}.mp3")
-        _synthesize_dubbed_track(
-            srt_items=srt_items,
-            total_duration_sec=video_dur,
-            voice_choice=voice_choice,
-            work_dir=work_dir,
-            out_mp3_path=out_mp3,
-            progress_cb=progress_cb
-        )
+            _save_job_state({"job_id": job_id, "status": "running", "step": "synthesizing_voice"})
 
-        if progress_cb:
-            progress_cb(0.90, desc="🎬 កំពុងបញ្ចូលសំឡេងខ្មែរទៅក្នុងវីដេអូ...")
+            out_mp3 = os.path.abspath(f"output/khmer_dub_{job_id}.mp3")
+            _synthesize_dubbed_track(
+                srt_items=srt_items,
+                total_duration_sec=video_dur,
+                voice_choice=voice_choice,
+                work_dir=work_dir,
+                out_mp3_path=out_mp3,
+                progress_cb=progress_cb,
+            )
 
-        _save_job_state({"job_id": job_id, "status": "running", "step": "rendering_video"})
+            if progress_cb:
+                progress_cb(0.90, desc="🎬 កំពុងបញ្ចូលសំឡេងខ្មែរទៅក្នុងវីដេអូ...")
 
-        out_mp4 = os.path.abspath(f"output/khmer_video_{job_id}.mp4")
-        _render_final_video(
-            video_path=video_path,
-            voice_mp3=out_mp3,
-            clean_srt_path=out_srt,
-            orig_vol=orig_vol,
-            burn_sub=burn_sub,
-            out_mp4_path=out_mp4
-        )
+            _save_job_state({"job_id": job_id, "status": "running", "step": "rendering_video"})
 
-        _save_job_state({
-            "job_id": job_id,
-            "status": "done",
-            "out_mp4": out_mp4,
-            "out_mp3": out_mp3,
-            "out_srt": out_srt,
-            "tagged_srt": tagged_srt_text
-        })
+            out_mp4 = os.path.abspath(f"output/khmer_video_{job_id}.mp4")
+            _render_final_video(
+                video_path=video_path,
+                voice_mp3=out_mp3,
+                clean_srt_path=out_srt,
+                orig_vol=orig_vol,
+                burn_sub=burn_sub,
+                out_mp4_path=out_mp4,
+            )
 
-        if progress_cb:
-            progress_cb(1.0, desc="✅ រួចរាល់ ១០០%!")
+            _save_job_state({
+                "job_id": job_id,
+                "status": "done",
+                "out_mp4": out_mp4,
+                "out_mp3": out_mp3,
+                "out_srt": out_srt,
+                "tagged_srt": tagged_srt_text,
+            })
 
-        return out_mp4, out_mp3, out_srt, tagged_srt_text
+            if progress_cb:
+                progress_cb(1.0, desc="✅ រួចរាល់ ១០០%!")
+
+            return out_mp4, out_mp3, out_srt, tagged_srt_text
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def rebuild_from_edited_srt(
@@ -915,7 +1014,7 @@ def rebuild_from_edited_srt(
     burn_sub=True,
     regenerate_voice=True,
     cached_audio_path=None,
-    progress_cb=None
+    progress_cb=None,
 ):
     if not video_path or not os.path.exists(video_path):
         raise RuntimeError("រកមិនឃើញឯកសារវីដេអូទេ!")
@@ -928,64 +1027,67 @@ def rebuild_from_edited_srt(
         os.makedirs(work_dir, exist_ok=True)
         os.makedirs("output", exist_ok=True)
 
-        _save_job_state({"job_id": job_id, "status": "running", "step": "rebuilding_srt"})
+        try:
+            _save_job_state({"job_id": job_id, "status": "running", "step": "rebuilding_srt"})
 
-        video_dur = _get_media_duration(video_path)
-        if video_dur <= 0:
-            video_dur = 10.0
+            video_dur = _get_media_duration(video_path)
+            if video_dur <= 0:
+                video_dur = 10.0
 
-        parsed_items = _parse_srt_blocks(edited_srt_text)
-        if not parsed_items:
-            raise RuntimeError("ទម្រង់ SRT មិនត្រឹមត្រូវទេ! សូមពិនិត្យម៉ោង 00:00:00,000 --> 00:00:02,000 ឡើងវិញ។")
+            parsed_items = _parse_srt_blocks(edited_srt_text)
+            if not parsed_items:
+                raise RuntimeError("ទម្រង់ SRT មិនត្រឹមត្រូវទេ! សូមពិនិត្យម៉ោង 00:00:00,000 --> 00:00:02,000 ឡើងវិញ។")
 
-        if progress_cb:
-            progress_cb(0.25, desc="📝 កំពុងរៀបចំអក្សររត់ SRT ថ្មី...")
+            if progress_cb:
+                progress_cb(0.25, desc="📝 កំពុងរៀបចំអក្សររត់ SRT ថ្មី...")
 
-        clean_blocks = []
-        for idx, (st, en, _, clean_line) in enumerate(parsed_items, start=1):
-            ts_line = f"{_format_srt_timestamp(st)} --> {_format_srt_timestamp(en)}"
-            clean_blocks.append(f"{idx}\n{ts_line}\n{clean_line}")
+            clean_blocks = []
+            for idx, (st, en, _, clean_line) in enumerate(parsed_items, start=1):
+                ts_line = f"{_format_srt_timestamp(st)} --> {_format_srt_timestamp(en)}"
+                clean_blocks.append(f"{idx}\n{ts_line}\n{_clean_khmer_subtitle_text(clean_line)}")
 
-        out_srt = os.path.abspath(f"output/khmer_sub_{job_id}.srt")
-        with open(out_srt, "w", encoding="utf-8") as f:
-            f.write("\n\n".join(clean_blocks) + "\n")
+            out_srt = os.path.abspath(f"output/khmer_sub_{job_id}.srt")
+            with open(out_srt, "w", encoding="utf-8") as f:
+                f.write("\n\n".join(clean_blocks) + "\n")
 
-        if regenerate_voice or not cached_audio_path or not os.path.exists(cached_audio_path):
-            out_mp3 = os.path.abspath(f"output/khmer_dub_{job_id}.mp3")
-            _synthesize_dubbed_track(
-                srt_items=parsed_items,
-                total_duration_sec=video_dur,
-                voice_choice=voice_choice,
-                work_dir=work_dir,
-                out_mp3_path=out_mp3,
-                progress_cb=progress_cb
+            if regenerate_voice or not cached_audio_path or not os.path.exists(cached_audio_path):
+                out_mp3 = os.path.abspath(f"output/khmer_dub_{job_id}.mp3")
+                _synthesize_dubbed_track(
+                    srt_items=parsed_items,
+                    total_duration_sec=video_dur,
+                    voice_choice=voice_choice,
+                    work_dir=work_dir,
+                    out_mp3_path=out_mp3,
+                    progress_cb=progress_cb,
+                )
+            else:
+                out_mp3 = cached_audio_path
+
+            if progress_cb:
+                progress_cb(0.88, desc="🎬 កំពុងបង្កើតវីដេអូថ្មី...")
+
+            out_mp4 = os.path.abspath(f"output/khmer_video_{job_id}.mp4")
+            _render_final_video(
+                video_path=video_path,
+                voice_mp3=out_mp3,
+                clean_srt_path=out_srt,
+                orig_vol=orig_vol,
+                burn_sub=burn_sub,
+                out_mp4_path=out_mp4,
             )
-        else:
-            out_mp3 = cached_audio_path
 
-        if progress_cb:
-            progress_cb(0.88, desc="🎬 កំពុងបង្កើតវីដេអូថ្មី...")
+            _save_job_state({
+                "job_id": job_id,
+                "status": "done",
+                "out_mp4": out_mp4,
+                "out_mp3": out_mp3,
+                "out_srt": out_srt,
+                "tagged_srt": edited_srt_text,
+            })
 
-        out_mp4 = os.path.abspath(f"output/khmer_video_{job_id}.mp4")
-        _render_final_video(
-            video_path=video_path,
-            voice_mp3=out_mp3,
-            clean_srt_path=out_srt,
-            orig_vol=orig_vol,
-            burn_sub=burn_sub,
-            out_mp4_path=out_mp4
-        )
+            if progress_cb:
+                progress_cb(1.0, desc="✅ រួចរាល់ ១០០%!")
 
-        _save_job_state({
-            "job_id": job_id,
-            "status": "done",
-            "out_mp4": out_mp4,
-            "out_mp3": out_mp3,
-            "out_srt": out_srt,
-            "tagged_srt": edited_srt_text
-        })
-
-        if progress_cb:
-            progress_cb(1.0, desc="✅ រួចរាល់ ១០០%!")
-
-        return out_mp4, out_mp3, out_srt
+            return out_mp4, out_mp3, out_srt
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
