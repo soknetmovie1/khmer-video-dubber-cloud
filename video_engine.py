@@ -437,26 +437,22 @@ def _translate_to_khmer(texts, src_lang="auto"):
 
     translated_all = []
     chunk_size = 25
-    edge_token = None  # Lazy fetch only if Google fails
+    edge_token = None
 
     for i in range(0, len(texts), chunk_size):
         chunk = texts[i:i + chunk_size]
 
-        # ១. Google Neural Batch (លឿនបំផុត ០.៥ វិនាទី និងគ្មាន Error TooMany)
         res_chunk = _google_batch_translate(chunk, src_lang=src_lang)
 
-        # ២. Microsoft Edge Batch (បម្រុង)
         if len(res_chunk) != len(chunk) or not any(_contains_khmer(x) for x in res_chunk):
             if edge_token is None:
                 edge_token = _get_edge_translate_token()
             if edge_token:
                 res_chunk = _microsoft_edge_translate(chunk, src_lang=src_lang, token=edge_token)
 
-        # ៣. Lingva Cloud Proxy (បម្រុង)
         if len(res_chunk) != len(chunk) or not any(_contains_khmer(x) for x in res_chunk):
             res_chunk = _lingva_batch_translate(chunk, src_lang=src_lang)
 
-        # ៤. MyMemory (បម្រុងចុងក្រោយ)
         if len(res_chunk) != len(chunk) or not any(_contains_khmer(x) for x in res_chunk):
             res_chunk = []
             mm_src = "zh-CN" if src_lang in ("zh", "zh-CN", "auto") else src_lang
@@ -811,6 +807,7 @@ def _synthesize_dubbed_track(srt_items, total_duration_sec, voice_choice, work_d
 
 def _render_final_video(video_path, voice_mp3, clean_srt_path, orig_vol, burn_sub, out_mp4_path):
     has_orig_audio = _has_audio_stream(video_path) and float(orig_vol) > 0.001
+    in_size_mb = os.path.getsize(video_path) / (1024.0 * 1024.0)
 
     vf_args = []
     if burn_sub and clean_srt_path and os.path.exists(clean_srt_path) and os.path.getsize(clean_srt_path) > 5:
@@ -823,15 +820,17 @@ def _render_final_video(video_path, voice_mp3, clean_srt_path, orig_vol, burn_su
         if sys.platform == "darwin":
             vf_args = ["-vf", f"subtitles='{esc_srt}':force_style='{style}'"]
         else:
-            # បង្រួមត្រឹម 720p លើ Linux CPU ដើម្បីឱ្យ Encode លឿនជាងមុន 4 ដង និងមិនលើស 240s Timeout
             vf_args = ["-vf", f"scale='min(1280,iw)':-2,subtitles='{esc_srt}':force_style='{style}'"]
+    elif sys.platform != "darwin" and in_size_mb > 8.0:
+        # បង្រួមទំហំវីដេអូធំៗលើ Cloud មកត្រឹម ~4MB ដើម្បីឱ្យ Browser ទាញយកភ្លាមៗក្រោយដល់ 100%
+        vf_args = ["-vf", "scale='min(1280,iw)':-2"]
 
     if not vf_args:
         vcodec_args = ["-c:v", "copy"]
     elif sys.platform == "darwin":
         vcodec_args = ["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"]
     else:
-        vcodec_args = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-threads", "1", "-pix_fmt", "yuv420p"]
+        vcodec_args = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "27", "-threads", "1", "-pix_fmt", "yuv420p"]
 
     def _build_cmd(video_codec, video_filter):
         if has_orig_audio:
@@ -850,7 +849,8 @@ def _render_final_video(video_path, voice_mp3, clean_srt_path, orig_vol, burn_su
                 "-map", "[aout]",
                 *video_filter,
                 *video_codec,
-                "-c:a", "aac", "-b:a", "192k",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart",
                 "-shortest", out_mp4_path,
             ]
         return [
@@ -861,16 +861,17 @@ def _render_final_video(video_path, voice_mp3, clean_srt_path, orig_vol, burn_su
             "-map", "1:a:0",
             *video_filter,
             *video_codec,
-            "-c:a", "aac", "-b:a", "192k",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
             "-shortest", out_mp4_path,
         ]
 
     res = subprocess.run(_build_cmd(vcodec_args, vf_args), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
     if not os.path.exists(out_mp4_path) or os.path.getsize(out_mp4_path) < 1000:
-        cpu_codec = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-threads", "1", "-pix_fmt", "yuv420p"]
+        cpu_codec = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "27", "-threads", "1", "-pix_fmt", "yuv420p"]
         simple_vf = []
-        if vf_args:
+        if burn_sub and clean_srt_path and os.path.exists(clean_srt_path):
             esc_srt = os.path.abspath(clean_srt_path).replace("\\", "/").replace(":", "\\:").replace("'", "'\\''")
             simple_vf = ["-vf", f"scale='min(1280,iw)':-2,subtitles='{esc_srt}'"]
         res = subprocess.run(_build_cmd(cpu_codec, simple_vf), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
