@@ -1,5 +1,6 @@
 import os
 import re
+import gc
 import sys
 import ssl
 import json
@@ -23,8 +24,9 @@ from deep_translator import MyMemoryTranslator
 
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
-os.environ["OMP_NUM_THREADS"] = "2"
-os.environ["MKL_NUM_THREADS"] = "2"
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 try:
     import av
@@ -117,12 +119,12 @@ SPEAKER_TAG_PATTERNS = [
 def _get_whisper_model():
     global _WHISPER_MODEL
     if _WHISPER_MODEL is None:
-        # ប្រើ "tiny" + cpu_threads=2 ដើម្បីកុំឱ្យពេញ RAM 512MB និងគាំង CPU លើ Cloud Server
+        print("[Soknouch AI] Loading Whisper tiny int8 (1 thread for 512MB RAM)...", flush=True)
         _WHISPER_MODEL = WhisperModel(
             "tiny",
             device="cpu",
             compute_type="int8",
-            cpu_threads=2,
+            cpu_threads=1,
             num_workers=1,
         )
     return _WHISPER_MODEL
@@ -189,7 +191,7 @@ def _clean_khmer_subtitle_text(text):
     return res
 
 
-def _prepare_smooth_khmer_tts(text):
+def _apply_khmer_script_rules(text):
     if not text:
         return ""
     res = text.strip()
@@ -213,10 +215,13 @@ def _prepare_smooth_khmer_tts(text):
 
     res = re.sub(r'[។៕៖ៗ\?\!\,\.\;\:\"\'\(\)\[\]\{\}]+', ' ', res)
     res = re.sub(r'[0-9០-៩]+', lambda m: f" {_number_to_khmer_words(m.group(0))} ", res)
-    cleaned = re.sub(r'\s+', ' ', res).strip()
+    return re.sub(r'\s+', ' ', res).strip()
+
+
+def _prepare_smooth_khmer_tts(text):
+    cleaned = _apply_khmer_script_rules(text)
     if not cleaned:
         return ""
-
     for w in [" តែ ", " ព្រោះ ", " ចឹង ", " ហើយ ", " ប៉ុន្តែ ", " ដូច្នេះ ", " អញ្ចឹង "]:
         cleaned = cleaned.replace(w, f",{w}")
     words = cleaned.split(" ")
@@ -284,53 +289,18 @@ def _estimate_segment_gender(samples_16k, sample_rate, start_sec, end_sec):
         return "female"
 
 
-def _google_batch_translate(texts, src_lang="auto"):
-    if not texts:
-        return []
-    global _LAST_TRANSLATE_ERROR
-
-    sl_map = {"zh": "zh-CN", "zh-Hans": "zh-CN", "zh-Hant": "zh-TW", "auto": "auto"}
-    sl = sl_map.get(src_lang, src_lang)
-
-    tagged_lines = []
-    for idx, t in enumerate(texts):
-        clean_t = re.sub(r'\s+', ' ', (t or "")).strip()
-        tagged_lines.append(f"[#{idx}#] {clean_t}")
-    joined_payload = "\n".join(tagged_lines)
-
-    url = (
-        f"https://translate.googleapis.com/translate_a/single"
-        f"?client=gtx&sl={urllib.parse.quote(sl)}&tl=km&dt=t"
-    )
-    post_data = urllib.parse.urlencode({"q": joined_payload}).encode("utf-8")
-
-    for attempt in range(3):
+def _split_numbered_lines(full_translated, expected_count):
+    result_map = {}
+    parts = re.split(r'\[\s*#\s*(\d+)\s*#\s*\]', full_translated)
+    for p_idx in range(1, len(parts) - 1, 2):
         try:
-            req = urllib.request.Request(
-                url,
-                data=post_data,
-                headers={
-                    "User-Agent": _BROWSER_UA,
-                    "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=25, context=_SSL_CTX) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
-
-            full_translated = "".join(part[0] for part in (raw[0] or []) if part and part[0])
-            result_map = {}
-            parts = re.split(r'\[\s*#\s*(\d+)\s*#\s*\]', full_translated)
-            for p_idx in range(1, len(parts) - 1, 2):
-                line_num = int(parts[p_idx])
-                line_val = parts[p_idx + 1].strip()
-                result_map[line_num] = line_val
-
-            if len(result_map) >= max(1, int(len(texts) * 0.8)):
-                return [result_map.get(i, "") for i in range(len(texts))]
-        except Exception as e:
-            _LAST_TRANSLATE_ERROR = f"GoogleGTX: {type(e).__name__} - {e}"
-            time.sleep(0.8 * (attempt + 1) + random.uniform(0.1, 0.4))
-
+            line_num = int(parts[p_idx])
+            line_val = parts[p_idx + 1].strip()
+            result_map[line_num] = line_val
+        except Exception:
+            pass
+    if len(result_map) >= max(1, int(expected_count * 0.75)):
+        return [result_map.get(i, "") for i in range(expected_count)]
     return []
 
 
@@ -347,8 +317,8 @@ def _get_edge_translate_token():
                     return tok
         except Exception as e:
             global _LAST_TRANSLATE_ERROR
-            _LAST_TRANSLATE_ERROR = f"EdgeAuth: {type(e).__name__} - {e}"
-            time.sleep(0.5 * (attempt + 1))
+            _LAST_TRANSLATE_ERROR = f"EdgeAuth: {type(e).__name__}"
+            time.sleep(0.4 * (attempt + 1))
     return ""
 
 
@@ -391,33 +361,120 @@ def _microsoft_edge_translate(texts, src_lang="auto", token=""):
                 out_list.append(translations[0].get("text", "").strip() if translations else "")
             return out_list
         except Exception as e:
-            _LAST_TRANSLATE_ERROR = f"MS-Edge: {type(e).__name__} - {e}"
+            _LAST_TRANSLATE_ERROR = f"MS-Edge: {type(e).__name__}"
             tok = _get_edge_translate_token() or tok
-            time.sleep(0.7 * (attempt + 1))
+            time.sleep(0.5 * (attempt + 1))
 
     return []
 
 
+def _google_batch_translate(texts, src_lang="auto"):
+    if not texts:
+        return []
+    global _LAST_TRANSLATE_ERROR
+
+    sl_map = {"zh": "zh-CN", "zh-Hans": "zh-CN", "zh-Hant": "zh-TW", "auto": "auto"}
+    sl = sl_map.get(src_lang, src_lang)
+
+    tagged_lines = [f"[#{idx}#] {re.sub(r'\\s+', ' ', (t or '')).strip()}" for idx, t in enumerate(texts)]
+    joined_payload = "\n".join(tagged_lines)
+    post_data = urllib.parse.urlencode({"q": joined_payload}).encode("utf-8")
+
+    endpoints = [
+        f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl={urllib.parse.quote(sl)}&tl=km",
+        f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={urllib.parse.quote(sl)}&tl=km&dt=t",
+    ]
+
+    for url in endpoints:
+        try:
+            req = urllib.request.Request(
+                url,
+                data=post_data,
+                headers={
+                    "User-Agent": _BROWSER_UA,
+                    "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=20, context=_SSL_CTX) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+
+            full_translated = ""
+            if isinstance(raw, list) and raw:
+                if isinstance(raw[0], list) and raw[0] and isinstance(raw[0][0], list):
+                    full_translated = "".join(part[0] for part in raw[0] if part and part[0])
+                elif isinstance(raw[0], list) and raw[0] and isinstance(raw[0][0], str):
+                    full_translated = raw[0][0]
+                elif isinstance(raw[0], str):
+                    full_translated = raw[0]
+
+            parsed = _split_numbered_lines(full_translated, len(texts))
+            if parsed:
+                return parsed
+        except Exception as e:
+            _LAST_TRANSLATE_ERROR = f"GoogleBatch: {type(e).__name__}"
+            time.sleep(0.4)
+
+    return []
+
+
+def _lingva_batch_translate(texts, src_lang="auto"):
+    """ប្រើ Lingva Proxy (Server បកប្រែឯករាជ្យ មិនជាប់ IP Ban របស់ Render.com)"""
+    if not texts:
+        return []
+    global _LAST_TRANSLATE_ERROR
+
+    sl_map = {"zh-CN": "zh", "zh-TW": "zh_HANT", "zh-Hans": "zh", "zh-Hant": "zh_HANT", "auto": "auto"}
+    sl = sl_map.get(src_lang, src_lang)
+
+    tagged_lines = [f"[#{idx}#] {re.sub(r'\\s+', ' ', (t or '')).strip()}" for idx, t in enumerate(texts)]
+    joined_payload = "\n".join(tagged_lines)
+    encoded_q = urllib.parse.quote(joined_payload, safe="")
+
+    mirrors = [
+        f"https://lingva.ml/api/v1/{sl}/km/{encoded_q}",
+        f"https://lingva.lunar.icu/api/v1/{sl}/km/{encoded_q}",
+    ]
+    for url in mirrors:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _BROWSER_UA})
+            with urllib.request.urlopen(req, timeout=20, context=_SSL_CTX) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            tr_text = data.get("translation", "")
+            parsed = _split_numbered_lines(tr_text, len(texts))
+            if parsed:
+                return parsed
+        except Exception as e:
+            _LAST_TRANSLATE_ERROR = f"Lingva: {type(e).__name__}"
+            time.sleep(0.3)
+    return []
+
+
 def _translate_to_khmer(texts, src_lang="auto"):
+    """ប្រព័ន្ធបកប្រែ ៤ ជាន់ (Edge Batch -> Google Batch -> Lingva Proxy -> MyMemory)"""
     if not texts:
         return []
     if src_lang == "km":
         return [_clean_khmer_subtitle_text(t) for t in texts]
 
     translated_all = []
-    chunk_size = 20
-    edge_token = ""
+    chunk_size = 15
+    edge_token = _get_edge_translate_token()
 
     for i in range(0, len(texts), chunk_size):
         chunk = texts[i:i + chunk_size]
 
-        res_chunk = _google_batch_translate(chunk, src_lang=src_lang)
+        # ១. Microsoft Edge Batch
+        res_chunk = _microsoft_edge_translate(chunk, src_lang=src_lang, token=edge_token) if edge_token else []
 
+        # ២. Google Batch (clients5 + gtx)
         if len(res_chunk) != len(chunk) or not any(_contains_khmer(x) for x in res_chunk):
-            if not edge_token:
-                edge_token = _get_edge_translate_token()
-            res_chunk = _microsoft_edge_translate(chunk, src_lang=src_lang, token=edge_token)
+            res_chunk = _google_batch_translate(chunk, src_lang=src_lang)
 
+        # ៣. Lingva Cloud Proxy (ការពារពេល IP របស់ Render ជាប់ Rate Limit)
+        if len(res_chunk) != len(chunk) or not any(_contains_khmer(x) for x in res_chunk):
+            res_chunk = _lingva_batch_translate(chunk, src_lang=src_lang)
+
+        # ៤. MyMemory (បម្រុងចុងក្រោយ)
         if len(res_chunk) != len(chunk) or not any(_contains_khmer(x) for x in res_chunk):
             res_chunk = []
             mm_src = "zh-CN" if src_lang in ("zh", "zh-CN", "auto") else src_lang
@@ -429,7 +486,7 @@ def _translate_to_khmer(texts, src_lang="auto"):
                 try:
                     mm_out = MyMemoryTranslator(source=mm_src, target="km-KH").translate(clean_src[:450])
                     res_chunk.append(mm_out if _contains_khmer(mm_out) else "")
-                    time.sleep(0.6)
+                    time.sleep(0.5)
                 except Exception as e_mm:
                     global _LAST_TRANSLATE_ERROR
                     _LAST_TRANSLATE_ERROR = f"MyMemory: {type(e_mm).__name__}"
@@ -441,13 +498,13 @@ def _translate_to_khmer(texts, src_lang="auto"):
             translated_all.append(final_line)
 
         if i + chunk_size < len(texts):
-            time.sleep(0.35)
+            time.sleep(0.25)
 
     if sum(1 for t in translated_all if _contains_khmer(t)) == 0:
         sample_src = texts[0][:60] if texts else ""
         detail = f" | មូលហេតុ៖ {_LAST_TRANSLATE_ERROR}" if _LAST_TRANSLATE_ERROR else ""
         raise RuntimeError(
-            f"មិនអាចបកប្រែអត្ថបទទៅជាភាសាខ្មែរបានទេ! សូមពិនិត្យអ៊ីនធឺណិតរបស់អ្នក (អត្ថបទដើម៖ '{sample_src}'{detail})"
+            f"មិនអាចបកប្រែអត្ថបទទៅជាភាសាខ្មែរបានទេ! (អត្ថបទដើម៖ '{sample_src}'{detail})"
         )
 
     return translated_all
@@ -540,23 +597,23 @@ def _estimate_target_tts_rate(khmer_text, max_sec, base_rate):
 async def _download_single_tts_async(sem, text, voice_name, rate_str, pitch_str, raw_mp3):
     global _LAST_TTS_ERROR
     async with sem:
-        await asyncio.sleep(random.uniform(0.03, 0.18))
+        await asyncio.sleep(random.uniform(0.03, 0.15))
         for attempt in range(4):
             use_rate = rate_str if attempt < 2 else "+0%"
             use_pitch = pitch_str if attempt < 2 else "+0Hz"
             try:
-                communicate = edge_tts.Communicate(
-                    text,
-                    voice_name,
-                    rate=use_rate,
-                    pitch=use_pitch,
-                )
+                if use_pitch != "+0Hz":
+                    communicate = edge_tts.Communicate(text, voice_name, rate=use_rate, pitch=use_pitch)
+                elif use_rate != "+0%":
+                    communicate = edge_tts.Communicate(text, voice_name, rate=use_rate)
+                else:
+                    communicate = edge_tts.Communicate(text, voice_name)
                 await communicate.save(raw_mp3)
                 if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) > 100:
                     return raw_mp3
             except Exception as err:
                 _LAST_TTS_ERROR = f"{type(err).__name__}: {err}"
-            await asyncio.sleep(0.5 * (attempt + 1) + random.uniform(0.1, 0.4))
+            await asyncio.sleep(0.45 * (attempt + 1) + random.uniform(0.1, 0.3))
     return None
 
 
@@ -680,6 +737,8 @@ def _build_mastered_mp3_from_timeline(timed_arrays, total_sec, work_dir, out_mp3
 
     timeline = np.clip(timeline, -0.98, 0.98)
     pcm16 = (timeline * 32767.0).astype(np.int16)
+    del timeline
+    gc.collect()
 
     merged_wav = os.path.join(work_dir, "merged_fast.wav")
     with wave.open(merged_wav, "wb") as wf:
@@ -687,6 +746,8 @@ def _build_mastered_mp3_from_timeline(timed_arrays, total_sec, work_dir, out_mp3
         wf.setsampwidth(2)
         wf.setframerate(sr)
         wf.writeframes(pcm16.tobytes())
+    del pcm16
+    gc.collect()
 
     mastering_af = (
         "highpass=f=85,"
@@ -755,7 +816,7 @@ def _synthesize_dubbed_track(srt_items, total_duration_sec, voice_choice, work_d
         progress_cb(0.75, desc="🎚️ កំពុងលាយ និងតម្រៀបសំឡេងឱ្យត្រូវតាមម៉ោង...")
 
     decode_tasks = list(zip(downloaded_paths, decode_meta))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(_process_decoded_clip_worker, decode_tasks))
 
     ready_arrays = [(st, arr) for st, arr in zip(start_times, results) if arr is not None and len(arr) > 0]
@@ -784,7 +845,7 @@ def _render_final_video(video_path, voice_mp3, clean_srt_path, orig_vol, burn_su
     elif sys.platform == "darwin":
         vcodec_args = ["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"]
     else:
-        vcodec_args = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-threads", "2", "-pix_fmt", "yuv420p"]
+        vcodec_args = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-threads", "1", "-pix_fmt", "yuv420p"]
 
     def _build_cmd(video_codec, video_filter):
         if has_orig_audio:
@@ -821,7 +882,7 @@ def _render_final_video(video_path, voice_mp3, clean_srt_path, orig_vol, burn_su
     res = subprocess.run(_build_cmd(vcodec_args, vf_args), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
     if not os.path.exists(out_mp4_path) or os.path.getsize(out_mp4_path) < 1000:
-        cpu_codec = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-threads", "2", "-pix_fmt", "yuv420p"]
+        cpu_codec = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-threads", "1", "-pix_fmt", "yuv420p"]
         simple_vf = []
         if vf_args:
             esc_srt = os.path.abspath(clean_srt_path).replace("\\", "/").replace(":", "\\:").replace("'", "'\\''")
@@ -852,6 +913,7 @@ def one_click_auto_dub(
         os.makedirs("output", exist_ok=True)
 
         try:
+            print(f"[Soknouch AI] Start job {job_id}", flush=True)
             _save_job_state({"job_id": job_id, "status": "running", "step": "extracting_audio"})
 
             video_dur = _get_media_duration(video_path)
@@ -874,13 +936,10 @@ def one_click_auto_dub(
             if not os.path.exists(extracted_wav):
                 raise RuntimeError("វីដេអូនេះមិនមានសំឡេងនិយាយសម្រាប់បកប្រែទេ!")
 
-            with wave.open(extracted_wav, "rb") as wf:
-                sr_16k = wf.getframerate()
-                samples_16k = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32)
-
             if progress_cb:
-                progress_cb(0.22, desc="⚡ កំពុងស្តាប់ និងបំបែកឃ្លានិយាយ (Whisper Fast)...")
+                progress_cb(0.22, desc="⚡ កំពុងស្តាប់ និងបំបែកឃ្លានិយាយ (Whisper AI)...")
 
+            gc.collect()
             model = _get_whisper_model()
             lang_arg = None if (not src_lang or src_lang == "auto") else src_lang
             init_prompt = "以下是普通话的句子，请使用简体中文和标点符号。" if lang_arg in (None, "zh", "zh-CN") else None
@@ -896,6 +955,9 @@ def one_click_auto_dub(
                 vad_parameters=dict(min_silence_duration_ms=500, speech_pad_ms=150),
             )
             merged_segments = _merge_close_whisper_segments(list(segments_gen))
+            gc.collect()
+            print(f"[Soknouch AI] Transcribed {len(merged_segments)} segments", flush=True)
+
             if not merged_segments:
                 raise RuntimeError("រកមិនឃើញសំឡេងមនុស្សនិយាយក្នុងវីដេអូនេះទេ!")
 
@@ -904,9 +966,17 @@ def one_click_auto_dub(
 
             source_texts = [seg[2] for seg in merged_segments]
             khmer_texts = _translate_to_khmer(source_texts, src_lang=src_lang)
+            print(f"[Soknouch AI] Translated {len(khmer_texts)} lines", flush=True)
 
             use_fixed_male = "ប្រុស" in voice_choice and "Auto" not in voice_choice
             use_fixed_female = "ស្រី" in voice_choice and "Auto" not in voice_choice
+
+            samples_16k = None
+            sr_16k = 16000
+            if not use_fixed_male and not use_fixed_female:
+                with wave.open(extracted_wav, "rb") as wf:
+                    sr_16k = wf.getframerate()
+                    samples_16k = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32)
 
             srt_items = []
             tagged_blocks = []
@@ -932,6 +1002,10 @@ def one_click_auto_dub(
                 tagged_blocks.append(f"{block_idx}\n{ts_line}\n{tag_label} {clean_km}")
                 clean_blocks.append(f"{block_idx}\n{ts_line}\n{clean_km}")
                 block_idx += 1
+
+            if samples_16k is not None:
+                del samples_16k
+                gc.collect()
 
             if not srt_items:
                 raise RuntimeError("មិនអាចបង្កើតអត្ថបទបកប្រែខ្មែរបានទេ!")
@@ -982,9 +1056,15 @@ def one_click_auto_dub(
             if progress_cb:
                 progress_cb(1.0, desc="✅ រួចរាល់ ១០០%!")
 
+            print(f"[Soknouch AI] Finished job {job_id}", flush=True)
             return out_mp4, out_mp3, out_srt, tagged_srt_text
+        except Exception as err:
+            print(f"[Soknouch AI ERROR] {type(err).__name__}: {err}", flush=True)
+            _save_job_state({"job_id": job_id, "status": "error", "error": str(err)})
+            raise
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+            gc.collect()
 
 
 def rebuild_from_edited_srt(
@@ -1070,5 +1150,10 @@ def rebuild_from_edited_srt(
                 progress_cb(1.0, desc="✅ រួចរាល់ ១០០%!")
 
             return out_mp4, out_mp3, out_srt
+        except Exception as err:
+            print(f"[Soknouch AI ERROR] {type(err).__name__}: {err}", flush=True)
+            _save_job_state({"job_id": job_id, "status": "error", "error": str(err)})
+            raise
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+            gc.collect()
